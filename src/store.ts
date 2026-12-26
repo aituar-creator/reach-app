@@ -1,3 +1,5 @@
+import type { Change } from './domain/records.ts';
+
 /** The only place that knows where records live. Screens never touch IndexedDB themselves. */
 const DB = 'reach';
 const TABLE = 'records';
@@ -53,6 +55,46 @@ export const read = <T>(key: string): Promise<T | undefined> =>
 
 export const write = (key: string, value: unknown): Promise<unknown> =>
   withRetry(() => once('readwrite', (t) => t.put(value, key)));
+
+/** Everything that is saved, by key. */
+export async function readAll(): Promise<Map<string, unknown>> {
+  return withRetry(async () => {
+    const db = await open();
+    return new Promise<Map<string, unknown>>((ok, fail) => {
+      const tx = db.transaction(TABLE, 'readonly');
+      const keys = tx.objectStore(TABLE).getAllKeys();
+      const values = tx.objectStore(TABLE).getAll();
+      tx.oncomplete = () => ok(new Map(keys.result.map((k, i) => [String(k), values.result[i]])));
+      tx.onabort = () => fail(tx.error ?? new Error('aborted'));
+      tx.onerror = () => fail(tx.error);
+    });
+  });
+}
+
+/** Writes all the changes or none of them. */
+export async function writeAll(list: Change[]): Promise<void> {
+  if (!list.length) return;
+  return withRetry(async () => {
+    const db = await open();
+    return new Promise<void>((ok, fail) => {
+      const tx = db.transaction(TABLE, 'readwrite');
+      tx.oncomplete = () => ok();
+      tx.onabort = () => fail(tx.error ?? new Error('aborted'));
+      tx.onerror = () => fail(tx.error);
+      const t = tx.objectStore(TABLE);
+      try {
+        for (const c of list) {
+          if (c.value === undefined) t.delete(c.key);
+          else t.put(c.value, c.key);
+        }
+      } catch (e) {
+        // A record that cannot be stored must not leave the others half saved.
+        fail(e);
+        tx.abort();
+      }
+    });
+  });
+}
 
 /** Asks the browser not to clear the records by itself. It may refuse. */
 export async function keepForever(): Promise<boolean> {
